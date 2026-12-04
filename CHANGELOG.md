@@ -3,6 +3,62 @@
 All notable changes to Laya-Decision are documented here. This project ports the upstream
 [Laya](https://github.com/NandhaKishorM/laya) engine; each entry notes the upstream version tracked.
 
+## 0.2.22 — tracks upstream Laya 0.5.12 (upstream @a105ae3e)
+
+Reviews the upstream span 0.5.3 (@54c72865) -> 0.5.12 (@a105ae3e), covering releases 0.5.4 through
+0.5.12. **One change reaches the carried Rust behaviour and is ported: reading the checkpoint config
+(`rl_agent_config.json`) now tolerates a leading UTF-8 BOM** (upstream `41f938a2`, "fix(agent): read
+the checkpoint config and calibration as utf-8-sig"). A `rl_agent_config.json` re-saved by a Windows
+editor starts with a UTF-8 BOM; `serde_json` rejects the leading U+FEFF with "expected value", so
+`Agent::load` on a local checkpoint directory refused the whole checkpoint even though the config was
+otherwise valid — exactly the failure upstream measured (`JSONDecodeError: Unexpected UTF-8 BOM`).
+`agent.rs` now strips a leading BOM before parsing the config, mirroring upstream reading the file as
+`utf-8-sig`; a config without a BOM reads identically. The new unit test `config_with_utf8_bom_parses`
+confirms a BOM-prefixed config is rejected by raw `serde_json` but parses after the strip, and that a
+BOM-free config reads the same.
+
+The calibration half of the upstream commit is not carried: the port has no calibration-file
+(`binning_map`) loader. `cargo fmt`, `clippy -D warnings`, the pure-logic + parity suite
+(63 tests, model feature off) and the full default-feature suite (78 tests) are green; the three golden
+fixtures (`lang.json`, `router.json`, `email.json`) are unaffected (config loading is not golden-
+covered). Vendored `reference/` snapshots synced to upstream @a105ae3e and `UPSTREAM_VERSION` now reads
+`0.5.12`.
+
+### Unported upstream changes
+
+- **`load()` engine-dispatch and option validation** (`08f3752e`, `602a5959`, `2afd1386`, `2971ef1a`,
+  `4789d48e`, `41f938a2`'s `_refuse_classic_only`, the `onnx_path`/`backend="onnx"` torch-only option
+  guards): the port's `Agent::load` has no vega/onnx alternate-engine dispatch and no `compile`/`fast`/
+  `device` options, so there is nothing to refuse — the options do not exist in the typed Rust
+  signature.
+- **`fix(agent): warmup applies max_len as the ceiling`** (`1ae8c01a`): the torch kernel/CUDA-graph
+  warmup path; the candle backend has no `warmup` (grep-confirmed, no counterpart in `crates/`).
+- **Router kwarg-introspection refactors** (`d8d2d9ca` read `system_one`/`predict_batch` signatures
+  instead of matching `TypeError` text, `_takes_kwarg`): structurally impossible in Rust where the
+  typed signatures cannot raise "unexpected keyword argument"; `route_batch`/`predict_batch` are not
+  carried.
+- **`fix(router): an explicit vega decision reports the reader`** (`44d84ad8`, `_repo_for`): the vega
+  lane; `vega_enabled` is permanently false in the port, so `_repo_for` degenerates to the existing
+  `_repo_str(self.models.get(key))`.
+- **Router hook-dispatch restructuring** (`0bc24f65` close prediction hooks when result processing
+  fails, `notify_error`, `on_error`/`on_predict_end` ordering, `apply_confidence_gate`): hooks and
+  `min_confidence` gating have no counterpart on the single-request Rust surface (`serve/main.rs`).
+- **`fix(cli): the --explain and --min-confidence guards count the media flags`** (`f9bdcd99`): the
+  port CLI is text-only (no `--image`/`--audio`/`--video`) and has no `--min-confidence`.
+- **`laya/structured.py` schema→question / answer-projection fixes** (`95ee0a57` anyOf/oneOf of
+  non-objects, JSON-pointer `~0`/`~1` unescape, `_project` omitting a `noul`/`score` answer that
+  carries no usable key or an out-of-range level, duplicate-label-before-boolean-collapse): there is no
+  `structured.rs` / schema-conversion path in `crates/` (the only `_project` in the port is
+  serve's `_project_jev_strict`, a different concern).
+- **`serve.py` LAYA_JEV_STRICT abstention-report note** (docstring only): the port emits no abstention
+  gate report (`abstention`/`abstention_threshold`/`low_confidence` absent from `crates/`).
+- **`lang.py` / `email.py` comment & docstring corrections** (net diff over the span is comment/
+  docstring-only — the `guess_latin_language` two-hits/tie wording, the unlisted-script/`analyse`
+  return-field notes, the email per-line-vs-whole-body cut note): no logic change, so no carried
+  behavioural move.
+- **ONNX, TypeScript SDK, langchain/agno integrations, vega/learn/video/policy/evals modules,
+  company-website/README removal, and version/nix/doc bumps**: out of scope as in prior cycles.
+
 ## 0.2.21 — tracks upstream Laya 0.5.3 (upstream @54c72865)
 
 Reviews the upstream span 0.4.22 (@462c2644) -> 0.5.3 (@54c72865), covering releases 0.4.23 through

@@ -97,7 +97,7 @@ impl Agent {
         }
         let files = resolve_files(&repo, &opts)?;
 
-        let cfg: Value = serde_json::from_slice(&std::fs::read(&files.config)?)?;
+        let cfg: Value = serde_json::from_slice(strip_bom(&std::fs::read(&files.config)?))?;
         let encoder_config: Value = serde_json::from_slice(&std::fs::read(&files.encoder_config)?)?;
 
         let max_len = cfg.get("max_len").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
@@ -833,6 +833,15 @@ fn resolve_files(model_id_or_path: &str, opts: &LoadOptions) -> Result<Checkpoin
     download_files(model_id_or_path, opts)
 }
 
+/// Strip a leading UTF-8 BOM (U+FEFF, bytes `EF BB BF`) so a `rl_agent_config.json` re-saved by a
+/// Windows editor still parses: serde_json rejects the leading code point and would otherwise refuse
+/// the whole checkpoint with "expected value". Upstream reads this file as `utf-8-sig` for the same
+/// reason (laya/agent.py, laya/evidence.py). A file without a BOM is returned unchanged, so a config
+/// written normally reads identically (upstream 41f938a2).
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 fn require(p: PathBuf) -> Result<PathBuf> {
     if p.exists() {
         Ok(p)
@@ -894,6 +903,27 @@ mod tests {
         assert!(is_local_checkpoint_arg("~/laya"));
         assert!(is_local_checkpoint_arg("org/repo"));
         assert!(is_local_checkpoint_arg("../ckpt"));
+    }
+
+    #[test]
+    fn config_with_utf8_bom_parses() {
+        // A `rl_agent_config.json` re-saved by a Windows editor carries a UTF-8 BOM; serde_json
+        // rejects the leading U+FEFF ("expected value") and the whole checkpoint is refused, while
+        // upstream reads this file as utf-8-sig. Stripping the BOM lets it parse (upstream 41f938a2).
+        let json = br#"{"max_len": 256, "head_max_len": 128}"#;
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(json);
+
+        // Without stripping, the BOM makes it unparseable.
+        assert!(serde_json::from_slice::<Value>(&with_bom).is_err());
+
+        let cfg: Value = serde_json::from_slice(strip_bom(&with_bom)).unwrap();
+        assert_eq!(cfg.get("max_len").and_then(|v| v.as_u64()), Some(256));
+        assert_eq!(cfg.get("head_max_len").and_then(|v| v.as_u64()), Some(128));
+
+        // A file without a BOM reads identically.
+        let cfg2: Value = serde_json::from_slice(strip_bom(json)).unwrap();
+        assert_eq!(cfg, cfg2);
     }
 
     #[test]

@@ -733,7 +733,12 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
                 f"(e.g. 'convaiinnovations/laya') or a directory your own training run wrote."
             )
 
-        with open(cfg_path) as f:
+        # `utf-8-sig`: a `rl_agent_config.json` written or re-saved by a Windows editor starts with
+        # a UTF-8 BOM, which the locale default keeps as U+FEFF, so the whole checkpoint was
+        # refused with `Unexpected UTF-8 BOM (decode using utf-8-sig)` -- while
+        # `laya/evidence.py:195` reads the very same artifact. Also pins the encoding, which the
+        # bare `open` left to the platform. A file without a BOM reads identically.
+        with open(cfg_path, encoding="utf-8-sig") as f:
             self.cfg = json.load(f)
         self.parallel_options = uses_parallel_layout(self.cfg)
 
@@ -1039,14 +1044,24 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
         be warmed manually. `fast=True` builds its kernels and CUDA graphs per shape bucket on
         first use; calling this before serving moves that cost out of the first requests.
         With the stock forward it is a few ordinary forward passes. `shapes` is a list
-        of (rows, tokens, markers); tokens are capped at the agent's `max_len`. Nothing is
+        of (rows, tokens, markers); tokens are capped at the agent's `max_len`, and markers at
+        the `max_len - 2` positions a row that wide has room for. Nothing is
         returned to or recorded for any caller, and hooks do not run.
         """
         max_len = int(self.cfg.get("max_len", 512))
         fill = self.tok.cls_token_id or 0
         t0 = time.perf_counter()
         for rows, tokens, markers in (self.WARMUP_SHAPES if shapes is None else shapes):
-            tokens = max(markers + 2, min(int(tokens), max_len))
+            # `max_len` is the ceiling this method documents, so it is applied last. `markers + 2`
+            # is a floor, not an override: the marker positions below are 1..markers, so they only
+            # fit a row of at least that width -- and taking the max afterwards let a wide-marker
+            # shape walk straight through the ceiling. Measured on a checkpoint with max_len=64,
+            # `warmup(shapes=[(1, 64, 64)])` submitted 66 tokens and the forward raised
+            # "The expanded size of the tensor (66) must match the existing size (64)".
+            # The markers are narrowed to what the checkpoint can hold first, and the row is then
+            # at least as wide as they need and never wider than `max_len`.
+            markers = max(1, min(int(markers), max_len - 2))
+            tokens = min(max(markers + 2, int(tokens)), max_len)
             self._infer({
                 "input_ids": torch.full((rows, tokens), fill, dtype=torch.long),
                 "attention_mask": torch.ones((rows, tokens), dtype=torch.long),
@@ -2201,7 +2216,10 @@ class Agent(HookRegistry, metaclass=_AgentMeta):
         not clamped, they are refused with a `ValueError` naming the field, because an
         out-of-range binning value would move a confidence with nothing to fall back to.
         """
-        with open(path) as f:
+        # `utf-8-sig` and an explicit encoding for the same reason as the checkpoint config above:
+        # a calibration file re-saved by a Windows editor carries a BOM and was refused as broken
+        # JSON, and the bare `open` left the encoding to the platform.
+        with open(path, encoding="utf-8-sig") as f:
             payload = json.load(f)
         apply_calibration_payload(self, payload)
 
@@ -2268,13 +2286,20 @@ def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
     Anything else (a Hub repo id, a local directory) is passed to `Agent` unchanged.
 
     `backend` selects "auto", "eager", "compile", "tilelang" or "onnx". ONNX returns
-    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx").
+    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx"); `onnx_path` selects
+    nothing on its own, so passing it without `backend="onnx"` is a `ValueError`.
     Other backends use `Agent`; an explicit backend takes precedence over the legacy flags.
+    The PyTorch-only options (`device`, `fast`, `compile`, `compile_warmup`, `compile_cache`,
+    `compile_mode`) are refused with a `ValueError` alongside "onnx" rather than dropped.
 
     `revision`/`expected_sha256` pin and verify the downloaded artifacts; see `Agent`.
     `hooks` / `on_predict_start` / `on_predict_end` observe or shape every prediction; see
     `laya.hooks`. `calibration` is the same optional JSON path accepted by `Agent`.
     """
+    if vegaml is not None and vegaml is not False:
+        # vega asked for by name: the vega branch below would drop a classic-only option, so refuse it.
+        # locals() is still just the arguments here, so every name in _CLASSIC_ONLY is checked.
+        _refuse_classic_only(locals())
     # vega is the default since 0.5.0: no checkpoint named and no classic-only option. Name one
     # ("laya", "multilingual", "typed-decisions", a repo or a directory), or vegaml=False, for the
     # classic encoder.
@@ -2282,6 +2307,18 @@ def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
                                       ("backend", backend), ("onnx_path", onnx_path),
                                       ("expected_sha256", expected_sha256),
                                       ("lang_temperatures", lang_temperatures)) if v}
+    # The compile options are the three in `_CLASSIC_ONLY` whose default is not falsy, so for them
+    # "the caller passed it" is "it differs from the default" and not truthiness. Filtered by `v`
+    # alone, `compile_cache=True` and `compile_warmup=False` came back through the vega
+    # constructor while the same arguments to `Agent(...)` selected the classic encoder, and
+    # `compile_mode` -- whose default "default" is truthy -- would have dragged every `load()` off
+    # vega. Comparing against the default is as close as this can get without changing the
+    # signature's documented defaults into sentinels: spelling out the default value reads as
+    # "nothing asked for" here, where `Agent(...)` sees the keyword and goes classic.
+    classic_opts.update({k: v for k, v, unset in (("compile_warmup", compile_warmup, True),
+                                                  ("compile_cache", compile_cache, False),
+                                                  ("compile_mode", compile_mode, "default"))
+                         if v != unset})
     if wants_vega((model_id_or_path,), dict(classic_opts, vegaml=vegaml)):
         vegaml = vegaml or True
     if model_id_or_path is None:
@@ -2292,7 +2329,9 @@ def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
         from .vega import VegaAgent
         return VegaAgent(model_id_or_path if model_id_or_path != "convaiinnovations/laya" else None,
                          device=device, token=token, vegaml=vegaml, revision=revision, hooks=hooks,
-                         on_predict_start=on_predict_start, on_predict_end=on_predict_end)
+                         on_predict_start=on_predict_start, on_predict_end=on_predict_end,
+                         hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
+                         hooks_timeout=hooks_timeout)
     # A registry name or alias resolves to the same (repo, subfolder) the Router would
     # pick, instead of being handed to the Hub as a repo id. A caller who spelled out a
     # subfolder is loading that subfolder of whatever repo they named, so the name is only
@@ -2309,7 +2348,41 @@ def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
     if backend is not None:
         from .backends import normalise
         backend = normalise(backend)
+    if onnx_path is not None and backend != "onnx":
+        # `onnx_path` is read inside the ONNX branch only, so without `backend="onnx"` it was
+        # silently discarded and a torch `Agent` was built -- which then failed on the weights
+        # file the caller deliberately does not have:
+        # `FileNotFoundError: Incompatible model: 'model.safetensors' not found in ...`, an error
+        # about a file nobody asked for, with nothing pointing at the argument that was ignored.
+        # It already counts as a classic-only option (it suppresses vega), so the one thing left
+        # is to say that it selects nothing by itself.
+        raise ValueError(
+            "onnx_path=%r needs backend='onnx'; on any other backend load() builds a PyTorch "
+            "Agent from the checkpoint's weights and the graph is never read. Pass "
+            "backend='onnx', or drop onnx_path." % (onnx_path,))
     if backend == "onnx":
+        # `ONNXAgent` takes the Hub-side options only, and this branch forwards exactly those, so
+        # every torch-only option used to be accepted here and then dropped -- no error, no
+        # warning, and for `device` not even an attribute to read back. The same values on the
+        # torch path below are checked (`compile_mode` raises, an absent CUDA device warns), and
+        # `device` is the one that can change an answer's cost rather than just being ignored:
+        # the session's execution provider comes from what onnxruntime reports available, so
+        # `device="cpu"` against a CUDA-enabled onnxruntime ran on the GPU in silence. Name the
+        # offenders instead of discarding them. A value equal to the default is not "passed":
+        # `load()` has no sentinels, so only a value the caller can only have chosen counts.
+        torch_only = [name for name, value, default in (("device", device, None),
+                                                        ("fast", fast, False),
+                                                        ("compile", compile, False),
+                                                        ("compile_warmup", compile_warmup, True),
+                                                        ("compile_cache", compile_cache, False),
+                                                        ("compile_mode", compile_mode, "default"))
+                      if value != default]
+        if torch_only:
+            raise ValueError(
+                "backend='onnx' does not accept %s: these configure the PyTorch runtime "
+                "(torch.compile, the TileLang fast path, the torch device) and onnxruntime "
+                "uses none of them -- it picks its own execution provider. Drop them, or load "
+                "this checkpoint without backend='onnx'." % ", ".join(torch_only))
         from .onnx_agent import ONNXAgent
         return ONNXAgent(model_id_or_path, onnx_path=onnx_path or "laya.onnx",
                          token=token, subfolder=subfolder, revision=revision, expected_sha256=expected_sha256,
@@ -2325,3 +2398,18 @@ def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
                  hooks=hooks, on_predict_start=on_predict_start, on_predict_end=on_predict_end,
                  hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
                  hooks_timeout=hooks_timeout, calibration=calibration, **options)
+
+
+def _refuse_classic_only(options) -> None:
+    """Refuse a classic-only option on the vega path rather than drop it: vega uses none of them, and
+    a caller whose `expected_sha256` vanished would believe a download was verified that never was.
+    A value equal to the classic default does not count as passed."""
+    import inspect
+
+    signature = inspect.signature(Agent.__init__).parameters
+    # onnx_path belongs to load(backend="onnx") rather than Agent; its default there is None.
+    passed = [k for k in _CLASSIC_ONLY
+              if k in options and options[k] != (signature[k].default if k in signature else None)]
+    if passed:
+        raise ValueError("vega does not use classic-encoder options (got %s); pass vegaml=False to load "
+                         "the classic encoder, or leave them out" % ", ".join(passed))
