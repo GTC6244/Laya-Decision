@@ -143,6 +143,89 @@ describe("structured/projection", () => {
     expect(answersToJson({ department: 5, urgency: "x" } as any, SCHEMA)).toEqual({});
   });
 
+  // Mirrors the off-option block in tests/test_structured.py. A choice naming none of the field's
+  // options is no usable answer: the field is omitted, like a non-object answer, instead of the
+  // raw label passing through as the value -- the passthrough let a `{ const: false }` schema
+  // return the string "true", a value the schema forbids.
+  const CONST_SCHEMA = { type: "object", properties: { flag: { const: false } } };
+  it("omits an off-option choice instead of passing the label through", () => {
+    expect(answersToJson({ flag: { type: "choice", choice: "true" } } as any, CONST_SCHEMA)).toEqual({});
+    expect(answersToJson({ flag: { type: "choice", choice: "false" } } as any, CONST_SCHEMA))
+      .toEqual({ flag: false });
+  });
+  it("omits an off-option choice and still projects the fields beside it", () => {
+    const values = answersToJson({ ...ANSWERS, department: { type: "choice", choice: "marketing" } } as any, SCHEMA);
+    expect(Object.prototype.hasOwnProperty.call(values, "department")).toBe(false);
+    expect(values.priority).toBe(2);
+  });
+  it("omits a choice answer without a choice key", () => {
+    expect(answersToJson({ flag: { type: "choice" } } as any, CONST_SCHEMA)).toEqual({});
+  });
+  // The missing-key guard must discriminate: without it, String(undefined) is "undefined" and
+  // String(null) is "null", so a missing key or an unset optional property would select an option
+  // that happens to carry one of those spellings. A missing key and an explicit undefined must
+  // stay omitted, while an explicit "null" -- the wire spelling of a selected null option -- or a
+  // JSON null still matches the null option (Python parity, tests/test_structured.py).
+  const UNDEF_SCHEMA = { type: "object", properties: { x: { enum: ["undefined", "a"] } } };
+  it("omits a choice answer without a usable choice key even if 'undefined' is an option", () => {
+    expect(answersToJson({ x: { type: "choice" } } as any, UNDEF_SCHEMA)).toEqual({});
+    expect(answersToJson({ x: { type: "choice", choice: undefined } } as any, UNDEF_SCHEMA)).toEqual({});
+  });
+  it("still matches the null option for an explicit null choice", () => {
+    const NULLABLE = { type: "object", properties: { x: { enum: ["a", null] } } };
+    expect(answersToJson({ x: { type: "choice", choice: "null" } } as any, NULLABLE)).toEqual({ x: null });
+    expect(answersToJson({ x: { type: "choice", choice: null } } as any, NULLABLE)).toEqual({ x: null });
+  });
+  it("matches a boolean choice value against the JSON-spelled label", () => {
+    expect(answersToJson({ flag: { type: "choice", choice: true } } as any,
+      { type: "object", properties: { flag: { const: true } } })).toEqual({ flag: true });
+  });
+
+  // Python parity (tests/test_structured.py, the decide/off-option block): an off-option choice
+  // is omitted from the projected values but kept in the detail maps -- unlike a non-object entry
+  // (omitted from all four), it is a real answer the model gave, and its confidence and
+  // probabilities are what diagnose the mismatch.
+  it("returnDetails omits an off-option choice from values but keeps its detail maps", async () => {
+    const runner = {
+      async predict() {
+        return {
+          answers: {
+            flag: { type: "choice", choice: "true", confidence: 0.9, answer_confidence: 0.9,
+                    probabilities: { false: 0.1, true: 0.9 } },
+            dept: { type: "choice", choice: "billing", confidence: 0.8, answer_confidence: 0.8,
+                    probabilities: { billing: 0.8, sales: 0.2 } },
+          },
+        };
+      },
+    };
+    const det = await decide(runner as any, "s",
+      { type: "object", properties: { flag: { const: false }, dept: { enum: ["billing", "sales"] } } },
+      { returnDetails: true });
+    expect(det.values).toEqual({ dept: "billing" });
+    expect(det.confidence.flag).toBe(0.9);
+    expect(det.answerConfidence.flag).toBe(0.9);
+    expect(det.probabilities.flag).toEqual({ false: 0.1, true: 0.9 });
+  });
+
+  // Python rounds both sides of the noul projection with `round(x, 4)`
+  // (`laya/structured.py:383`), which reads the double's own decimal expansion and breaks a real
+  // tie to even. The local `Math.round(v * 1e4) / 1e4` disagreed on both fields at once: at
+  // p = 0.24375 CPython 3.13 reports false 0.7562 / true 0.2437 and it reported 0.7563 / 0.2438.
+  it.each([
+    [0.24375, 0.7562, 0.2437],
+    [0.36545, 0.6345, 0.3654],
+    [0.63455, 0.3655, 0.6345],
+  ])("returnDetails rounds a noul probability pair as Python does (p=%f)", async (p, pFalse, pTrue) => {
+    const runner = {
+      async predict() {
+        return { answers: { flag: { type: "noul", noul: p, confidence: p, answer_confidence: p } } };
+      },
+    };
+    const det = await decide(runner as any, "s",
+      { type: "object", properties: { flag: { type: "boolean" } } }, { returnDetails: true });
+    expect(det.probabilities.flag).toEqual({ false: pFalse, true: pTrue });
+  });
+
   // The same entry reaches `decide` through a runner, not only through answersToJson, and
   // `returnDetails` walks it a second time to build the per-field maps. Python omits it from all
   // four (`values`, `confidence`, `answer_confidence`, `probabilities`); the unguarded loop added a
@@ -184,13 +267,11 @@ describe("structured/rejections", () => {
         .toThrowError(/properties\.a: .*multiple non-null types/);
     }
   });
-  it("rejects arrays, nested objects and $ref", () => {
+  it("rejects arrays and nested objects", () => {
     expect(bad({ type: "object", properties: { a: { type: "array", items: { type: "string" } } } }))
       .toThrowError(SchemaError);
     expect(bad({ type: "object", properties: { a: { type: "object", properties: {} } } }))
       .toThrowError(/nested objects are not supported/);
-    expect(bad({ type: "object", properties: { a: { $ref: "#/$defs/X" } } }))
-      .toThrowError(/\$ref\/recursion is not supported/);
   });
   it("rejects an unbounded or too-wide number", () => {
     expect(bad({ type: "object", properties: { a: { type: "integer", minimum: 0 } } }))
@@ -731,5 +812,69 @@ describe("structured/decideBatch Router hook forwarding", () => {
     expect(calls).toHaveLength(1);
     expect("onPredictStart" in calls[0].requests[0]).toBe(false);
     expect(typeof calls[0].opts.onPredictStart).toBe("function");
+  });
+});
+
+// Pydantic renders every `Enum` field as `{"$ref": "#/$defs/<Name>"}` (v1 and draft-07 use
+// `#/definitions/`, and wrap a described ref in a one-item `allOf`), so a local ref to an enum
+// definition plans as the enum it points at, as tests/test_structured.py checks for Python.
+describe("local $ref, as Python does", () => {
+  const withDefs = (props: Record<string, unknown>, key = "$defs") => ({
+    type: "object", properties: props, [key]: {
+      Dept: { enum: ["billing", "support"], type: "string", title: "Dept", description: "The team that owns it." },
+      Prio: { enum: [0, 1, 2], type: "integer", title: "Prio" },
+      Alias: { $ref: `#/${key}/Prio` },
+      Node: { type: "object", properties: { next: { $ref: `#/${key}/Node` } } },
+      Loop: { $ref: `#/${key}/Loop` },
+      Maybe: { anyOf: [{ $ref: `#/${key}/Maybe` }, { type: "null" }] },
+    },
+  });
+  const refs = withDefs({
+    dept: { $ref: "#/$defs/Dept" },
+    described: { $ref: "#/$defs/Dept", description: "Which team?" },
+    optional: { anyOf: [{ $ref: "#/$defs/Dept" }, { type: "null" }], default: null, description: "Which team, if any?" },
+    wrapped: { allOf: [{ $ref: "#/$defs/Dept" }], description: "Which team (v1)?" },
+    prio: { $ref: "#/$defs/Prio", default: 0 },
+    alias: { $ref: "#/$defs/Alias" },
+  });
+  const refError = (prop: unknown, key = "$defs") => () => planFromJsonSchema(withDefs({ a: prop }, key));
+
+  it("resolves an enum definition, keeping the property's own keys on top", () => {
+    const before = JSON.stringify(refs);
+    const q = questionsFromJsonSchema(refs) as Record<string, Record<string, unknown>>;
+    expect(JSON.stringify(refs)).toBe(before); // planning does not mutate the schema
+    expect(q.dept.type).toBe("choice");
+    expect(Object.keys(q.dept.criteria as object)).toEqual(["billing", "support"]);
+    expect(q.dept.instructions).toBe("What is `dept`?"); // the definition's description is the type's
+    expect(q.described.instructions).toBe("Which team?");
+    expect([q.optional.type, q.optional.instructions]).toEqual(["choice", "Which team, if any?"]);
+    expect([q.wrapped.type, q.wrapped.instructions]).toEqual(["choice", "Which team (v1)?"]);
+    expect(Object.keys(q.prio.criteria as object)).toEqual(["0", "1", "2"]);
+    expect(Object.keys(q.alias.criteria as object)).toEqual(["0", "1", "2"]);
+    expect(answersToJson({ dept: { choice: "support" }, prio: { choice: "2" }, alias: { choice: "1" } } as never, refs))
+      .toEqual({ dept: "support", prio: 2, alias: 1 });
+  });
+
+  it("resolves draft-07 #/definitions/ and a one-item allOf around an inline schema", () => {
+    const d = questionsFromJsonSchema(withDefs({ a: { $ref: "#/definitions/Dept" } }, "definitions"));
+    expect(d.a.type).toBe("choice");
+    expect(questionsFromJsonSchema({ type: "object", properties: { a: { allOf: [{ type: "boolean" }] } } }).a.type)
+      .toBe("noul");
+  });
+
+  it("rejects what Python rejects, with the same message", () => {
+    const unresolved = (ref: string) =>
+      `properties.a: $ref '${ref}' does not resolve to an entry of this schema's '$defs' or 'definitions'`;
+    expect(refError({ $ref: "#/$defs/Nope" })).toThrowError(unresolved("#/$defs/Nope"));
+    expect(refError({ $ref: "#/definitions/Dept" })).toThrowError(unresolved("#/definitions/Dept"));
+    expect(refError({ $ref: "other.json#/$defs/Dept" })).toThrowError(unresolved("other.json#/$defs/Dept"));
+    expect(refError({ $ref: "#/$defs/X" }, "unused")).toThrowError(unresolved("#/$defs/X"));
+    expect(refError({ $ref: "#/$defs/constructor" })).toThrowError(unresolved("#/$defs/constructor"));
+    expect(refError({ $ref: "#/$defs/Loop" })).toThrowError("properties.a: $ref '#/$defs/Loop' is recursive; flatten the schema");
+    expect(refError({ $ref: "#/$defs/Maybe" })).toThrowError("properties.a: $ref '#/$defs/Maybe' is recursive; flatten the schema");
+    expect(refError({ $ref: "#/$defs/Node" })).toThrowError("properties.a: nested objects are not supported; flatten the schema");
+    // an unsupported definition is reported as resolved, not as the `$ref` that named it
+    const nullDef = { type: "object", properties: { a: { $ref: "#/$defs/X" } }, $defs: { X: { type: "null" } } };
+    expect(() => planFromJsonSchema(nullDef)).toThrowError("properties.a: unsupported schema {'type': 'null'}");
   });
 });

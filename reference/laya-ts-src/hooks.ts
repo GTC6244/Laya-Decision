@@ -44,8 +44,20 @@ export class PredictContext {
     }
   }
 
-  /** Set cached results from a start hook; inference is skipped, end hooks still run. */
+  /** Set cached results from a start hook; inference is skipped, end hooks still run.
+   *
+   * `results` replaces the whole call: one entry per state in `ctx.states`, in order, or a
+   * single entry for the whole call (what `predictLong` takes as the document's answer). Any
+   * other count throws here, under the caller's `hooksRaise` policy, instead of `systemOne`
+   * returning `undefined` or `predictBatch` returning fewer results than it was given states.
+   */
   skip(results: Record<string, unknown>[]): void {
+    const states = this.states;
+    if (Array.isArray(states) && Array.isArray(results) && results.length !== 1 && results.length !== states.length) {
+      throw new Error(
+        `ctx.skip() takes one result for the whole call or one per state in ctx.states (${states.length}); got ${results.length}`,
+      );
+    }
     this.results = results;
   }
 
@@ -111,7 +123,7 @@ function isHookLike(item: unknown): item is Hook {
   return (
     typeof item === "object" &&
     item !== null &&
-    HOOK_EVENTS.some((e) => typeof (item as Record<string, unknown>)[e] === "function")
+    HOOK_EVENTS.some((e) => (item as Record<string, unknown>)[e] != null)
   );
 }
 
@@ -145,6 +157,15 @@ export function normaliseHooks(
           "a hook must be a plain callable or implement hook methods, not both",
         );
       }
+      // A class whose instances are hooks (`addHook(MyHook)` without `new`), as Python refuses it.
+      // A native class is caught by its source text, which also covers an empty class or one
+      // whose hooks are instance fields; an ES5 constructor by the hook methods on its prototype.
+      const proto = (item as { prototype?: unknown }).prototype;
+      if (/^class\b/.test(Function.prototype.toString.call(item)) || isHookLike(proto)) {
+        throw new TypeError(
+          `hooks entries must be instances, not classes; got ${item.name}. Instantiate it first.`,
+        );
+      }
       throw new TypeError(
         "a plain callable is ambiguous; pass it as onPredictStart or onPredictEnd",
       );
@@ -161,26 +182,34 @@ export function normaliseHooks(
         `a hook must implement at least one hook method (${HOOK_EVENTS.join(", ")})`,
       );
     }
+    // Python refuses a non-callable event attribute; dispatch would skip it, so it never fired.
+    for (const e of HOOK_EVENTS) {
+      const method = (item as Record<string, unknown>)[e];
+      if (method !== undefined && method !== null && typeof method !== "function") {
+        throw new TypeError(`hooks entry ${typeName(item)}.${e} must be callable, got ${typeName(method)}`);
+      }
+    }
     out.push(item as Hook);
   };
   append(hooks);
-  if (onPredictStart !== null && onPredictStart !== undefined) {
-    if (typeof onPredictStart !== "function") {
-      throw new TypeError(`onPredictStart must be callable, got ${typeName(onPredictStart)}`);
+  // `PredictHookArg` is one callable or a list of them, as Python's `_as_sequence` reads it.
+  const asList = (arg: PredictHookArg): unknown[] =>
+    arg === null || arg === undefined ? [] : Array.isArray(arg) ? arg : [arg];
+  const starts = asList(onPredictStart);
+  const ends = asList(onPredictEnd);
+  for (const fn of starts) {
+    if (typeof fn !== "function") {
+      throw new TypeError(`onPredictStart must be callable, got ${typeName(fn)}`);
     }
-    out.push({ onPredictStart });
+    out.push({ onPredictStart: fn as PredictHook });
   }
-  if (onPredictEnd !== null && onPredictEnd !== undefined) {
-    if (typeof onPredictEnd !== "function") {
-      throw new TypeError(`onPredictEnd must be callable, got ${typeName(onPredictEnd)}`);
+  for (const fn of ends) {
+    if (typeof fn !== "function") {
+      throw new TypeError(`onPredictEnd must be callable, got ${typeName(fn)}`);
     }
-    out.push({ onPredictEnd });
+    out.push({ onPredictEnd: fn as PredictHook });
   }
-  if (
-    onPredictStart !== null &&
-    onPredictStart !== undefined &&
-    onPredictStart === (onPredictEnd as unknown)
-  ) {
+  if (starts.some((fn) => ends.includes(fn))) {
     throw new TypeError(
       "onPredictStart and onPredictEnd must be different callables; one callable cannot serve both events",
     );
@@ -291,7 +320,16 @@ export class HookRegistry {
     const added = normaliseHooks(hookArgs);
     this.hooks = [...this.hooks, ...added];
     const release = (): void => {
-      this.hooks = this.hooks.filter((installed) => !added.includes(installed));
+      const current = [...this.hooks];
+      for (const hook of added) {
+        for (let i = current.length - 1; i >= 0; i--) {
+          if (current[i] === hook) {
+            current.splice(i, 1);
+            break;
+          }
+        }
+      }
+      this.hooks = current;
     };
     let out: T;
     try {

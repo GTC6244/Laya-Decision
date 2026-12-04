@@ -126,6 +126,32 @@ describe("agent hooks", () => {
     expect(r["stamped"]).toBe(true);
   });
 
+  // `skip()` replaces the whole call, so the count is part of its contract: one result per
+  // state, or one for the whole call. Anything else used to pass through: `systemOne` returned
+  // `undefined` and `predictBatch` returned fewer results than states. tests/test_hooks.py pins
+  // the same refusal for Python.
+  it("ctx.skip() refuses a result count that is neither one nor one per state, as Python does", async () => {
+    const cached = { model: "cache", answers: {}, usage: { input_tokens: 0, output_tokens: 0 } };
+    const skipper = (...results: unknown[]) => ({ onPredictStart: (ctx: PredictContext) => ctx.skip(results as never) });
+
+    const seen: string[] = [];
+    expect(await makeAgent(seen, skipper(cached, cached, cached)).predictBatch(["s0", "s1", "s2"], QUESTIONS))
+      .toEqual([cached, cached, cached]);
+    expect(await makeAgent(seen, skipper(cached)).predictBatch(["s0", "s1"], QUESTIONS)).toHaveLength(1);
+    expect(seen).toEqual([]); // accepted skips never ran the model
+
+    await expect(makeAgent(seen, skipper(cached, cached)).predictBatch(["s0", "s1", "s2"], QUESTIONS))
+      .rejects.toThrow("one per state in ctx.states (3); got 2");
+    await expect(makeAgent(seen, skipper()).systemOne("s0", QUESTIONS))
+      .rejects.toThrow("one per state in ctx.states (1); got 0");
+    expect(seen).toEqual([]); // a refused skip throws before inference
+
+    // under hooksRaise: false the refusal is a hook failure like any other: the call still answers
+    const r = await makeAgent(seen, { ...skipper(), hooksRaise: false }).systemOne("s0", QUESTIONS);
+    expect(r).toBeDefined();
+    expect(seen).toContain("s0"); // inference ran instead
+  });
+
   it("an async start hook may skip inference after an await", async () => {
     const seen: string[] = [];
     const cached = { model: "cache", answers: {}, usage: { input_tokens: 0, output_tokens: 0 } };
@@ -362,6 +388,35 @@ describe("router hooks", () => {
     expect(events).toEqual(["load:english", "evict:english", "load:multilingual"]);
     expect(router.loaded).toEqual(["multilingual"]);
   });
+
+  it("unload fires onEvict once per checkpoint it frees, as Python does", async () => {
+    const events: string[] = [];
+    const { router } = makeRouter({
+      hooks: [{ onEvict: (ctx: PredictContext) => events.push(`evict:${String(ctx.model)}`) }],
+    });
+    await router.load("english");
+    await router.load("multilingual");
+    const pending = router.unload("english");
+    expect(router.loaded).toEqual(["multilingual"]); // freed before the promise settles
+    await pending;
+    await router.unload("english"); // not resident: nothing freed, no event
+    await router.load("english");
+    await router.unload(); // everything resident, in load order
+    expect(events).toEqual(["evict:english", "evict:multilingual", "evict:english"]);
+    expect(router.loaded).toEqual([]);
+    expect(() => router.unload("no-such-model")).toThrow(/unknown model/); // synchronously, as before
+  });
+
+  it("unload fires onEvict only for names still resident, once each", async () => {
+    const events: string[] = [];
+    const { router } = makeRouter({
+      hooks: [{ onEvict: (ctx: PredictContext) => events.push(String(ctx.model)) }],
+    });
+    await router.load("english");
+    (router as unknown as { _order: string[] })._order.push("english", "multilingual"); // a stale order entry
+    await router.unload();
+    expect(events).toEqual(["english"]);
+  });
 });
 
 describe("hook registry and normalisation", () => {
@@ -376,11 +431,75 @@ describe("hook registry and normalisation", () => {
   it("rejects the same callable for both start and end", () => {
     const fn = () => {};
     expect(() => normaliseHooks(undefined, fn, fn)).toThrow(/different callables/);
+    expect(() => normaliseHooks(undefined, [fn], [() => {}, fn])).toThrow(/different callables/);
+  });
+
+  // hooks.json `normalise_refusals`: "a class rather than an instance" is refused with
+  // "Instantiate it first". Telling the caller to pass the class as onPredictStart instead
+  // made every prediction fail with "Class constructor ... cannot be invoked without 'new'".
+  it("rejects a hook class passed instead of an instance, as Python does", () => {
+    class MyHook extends BaseHook {}
+    const want = new TypeError("hooks entries must be instances, not classes; got MyHook. Instantiate it first.");
+    expect(() => normaliseHooks(MyHook as never)).toThrow(want);
+    expect(() => normaliseHooks([MyHook] as never)).toThrow(want);
+    expect(() => new HookRegistry().addHook(MyHook as never)).toThrow(want);
+    class Plain {
+      onPredictEnd(): void {}
+    }
+    expect(() => normaliseHooks([Plain] as never)).toThrow(/must be instances, not classes; got Plain/);
+    class Fields {
+      onPredictStart = (): void => {};
+    }
+    class Empty {}
+    expect(() => normaliseHooks([Fields] as never)).toThrow(/must be instances, not classes; got Fields/);
+    expect(() => normaliseHooks([Empty] as never)).toThrow(/must be instances, not classes; got Empty/);
+    function Es5Hook(this: unknown) {}
+    Es5Hook.prototype.onError = function () {};
+    expect(() => normaliseHooks([Es5Hook] as never)).toThrow(/must be instances, not classes; got Es5Hook/);
+    // The instances themselves still install.
+    expect(normaliseHooks([new MyHook(), new Fields(), new Plain()] as never)).toHaveLength(3);
+    // A plain callable is still the ambiguous case.
+    expect(() => normaliseHooks((() => {}) as never)).toThrow(/ambiguous/);
+    expect(() => normaliseHooks(function named() {} as never)).toThrow(/ambiguous/);
+  });
+
+  // `PredictHookArg` declares a list, and tests/test_hooks.py ("sequence/runs in order") runs one.
+  it("runs a list of onPredictStart/onPredictEnd callables in order, as Python does", async () => {
+    const seq: string[] = [];
+    const agent = makeAgent([], {
+      onPredictStart: [() => seq.push("start1"), () => seq.push("start2")],
+      onPredictEnd: [() => seq.push("end1")],
+    });
+    await agent.predictBatch(["s0"], QUESTIONS, {
+      onPredictStart: [() => seq.push("percall1"), () => seq.push("percall2")],
+    });
+    expect(seq).toEqual(["start1", "start2", "percall1", "percall2", "end1"]);
+    expect(() => normaliseHooks(undefined, [() => {}, 42 as never])).toThrow(/onPredictStart must be callable, got/);
   });
 
   it("rejects objects with no hook methods and non-callable onPredictStart", () => {
     expect(() => normaliseHooks({ notAHook: 1 } as never)).toThrow(/at least one hook method/);
     expect(() => normaliseHooks(undefined, 42 as never)).toThrow(/onPredictStart must be callable/);
+  });
+
+  // hooks.json `normalise_refusals`: "an event attribute that is not callable" is refused by
+  // Python (`hooks entry _NotCallable.on_predict_start must be callable, got str`), not dropped.
+  it("rejects a hook whose event attribute is not callable, as Python does", () => {
+    const pending = Promise.resolve();
+    expect(() => normaliseHooks({ onPredictStart: () => {}, onPredictEnd: pending } as never)).toThrow(
+      new TypeError("hooks entry Object.onPredictEnd must be callable, got Promise"),
+    );
+    class NotCallable {
+      onPredictStart = "x";
+    }
+    expect(() => normaliseHooks([new NotCallable()] as never)).toThrow(
+      new TypeError("hooks entry NotCallable.onPredictStart must be callable, got string"),
+    );
+    const reg = new HookRegistry();
+    expect(() => reg.addHook({ onError: () => {}, onEvict: 1 } as never)).toThrow(/onEvict must be callable/);
+    expect(reg.hooks).toHaveLength(0);
+    // An absent event is still an absent event.
+    expect(normaliseHooks({ onPredictStart: () => {}, onPredictEnd: undefined } as never)).toHaveLength(1);
   });
 
   it("addHook/removeHook chain and withHooks scopes async callbacks", async () => {
@@ -399,6 +518,53 @@ describe("hook registry and normalisation", () => {
     });
     expect(hits).toEqual(["hit"]);
     expect(router.hooks).toHaveLength(0); // removed after the callback settles
+  });
+
+  it("withHooks removes only the copies installed by each scope", async () => {
+    const hook: Hook = { onPredictStart: () => {} };
+
+    const syncReg = new HookRegistry();
+    syncReg.addHook(hook);
+    syncReg.withHooks([hook], () => expect(syncReg.hooks).toEqual([hook, hook]));
+    expect(syncReg.hooks).toEqual([hook]);
+
+    const asyncReg = new HookRegistry();
+    asyncReg.addHook(hook);
+    await asyncReg.withHooks([hook], async () => {
+      await Promise.resolve();
+      expect(asyncReg.hooks).toEqual([hook, hook]);
+    });
+    expect(asyncReg.hooks).toEqual([hook]);
+
+    const insideReg = new HookRegistry();
+    const temporary: Hook = { onPredictEnd: () => {} };
+    const addedInside: Hook = { onError: () => {} };
+    insideReg.withHooks([temporary], () => insideReg.addHook(addedInside));
+    expect(insideReg.hooks).toEqual([addedInside]);
+
+    const overlapReg = new HookRegistry();
+    const original: Hook = { onRoute: () => {} };
+    overlapReg.addHook(original);
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    const first = overlapReg.withHooks([hook], async () => {
+      await new Promise<void>((resolve) => { finishFirst = resolve; });
+    });
+    const second = overlapReg.withHooks([hook], async () => {
+      await new Promise<void>((resolve) => { finishSecond = resolve; });
+    });
+    expect(overlapReg.hooks).toEqual([original, hook, hook]);
+    finishFirst();
+    await first;
+    expect(overlapReg.hooks).toEqual([original, hook]);
+    finishSecond();
+    await second;
+    expect(overlapReg.hooks).toEqual([original]);
+
+    const repeatedReg = new HookRegistry();
+    repeatedReg.addHook(hook);
+    repeatedReg.withHooks([hook, hook], () => expect(repeatedReg.hooks).toEqual([hook, hook, hook]));
+    expect(repeatedReg.hooks).toEqual([hook]);
   });
 });
 

@@ -98,6 +98,19 @@ def _schema_of(model: Any) -> Dict[str, Any]:
     raise SchemaError("expected a JSON schema dict or a pydantic model, got %s" % type(model).__name__)
 
 
+def _choice_label(value: Any) -> str:
+    # The option label is the value's JSON spelling, not Python's: a bool is "true"/"false" and
+    # None is "null", exactly as the schema itself writes them and as the TypeScript port
+    # (laya-ts/src/structured.ts) labels the same options. str(True) = "True" asked a different
+    # question here than the port asks there, and an answer written by one side missed the other
+    # side's options on the way back through _project.
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _enum_field(path: str, name: str, values: Sequence[Any], description: Optional[str]) -> _Field:
     # A JSON 'enum' is an array. Reject a bare scalar before len(): a str is iterable, so without
     # this check it silently splits into per-character options instead of erroring (the module
@@ -108,11 +121,12 @@ def _enum_field(path: str, name: str, values: Sequence[Any], description: Option
         raise SchemaError("%s: %d options exceeds MAX_OPTIONS=%d" % (path, len(values), MAX_OPTIONS))
     if not values:
         raise SchemaError("%s: 'enum' must not be empty" % path)
-    if all(isinstance(v, bool) for v in values) and len(set(values)) == 2:
-        return _noul_field(path, name, description)
-    options = [(("null" if v is None else str(v)), v) for v in values]
+    # Check duplicate labels before collapsing a two-valued boolean enum to a noul.
+    options = [(_choice_label(v), v) for v in values]
     if len({label for label, _ in options}) != len(options):
         raise SchemaError("%s: enum values produce duplicate choice labels" % path)
+    if all(isinstance(v, bool) for v in values) and len(set(values)) == 2:
+        return _noul_field(path, name, description)
     criteria = {label: None for label, _ in options}
     question = {
         "type": "choice",
@@ -161,6 +175,11 @@ def _score_field(path: str, name: str, prop: Dict[str, Any],
 _LOCAL_REFS = (("#/$defs/", "$defs"), ("#/definitions/", "definitions"))
 
 
+def _unescape_pointer_token(token: str) -> str:
+    # RFC 6901 requires this order: decoding `~0` first would turn `~01` into `/`.
+    return token.replace("~1", "/").replace("~0", "~")
+
+
 def _inline_ref(path: str, prop: Dict[str, Any], root: Dict[str, Any],
                 seen: Tuple[str, ...]) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
     """Replace a local `$ref` with the definition it names, the property's own keys on top.
@@ -180,7 +199,7 @@ def _inline_ref(path: str, prop: Dict[str, Any], root: Dict[str, Any],
     for prefix, key in _LOCAL_REFS:
         defs = root.get(key)
         if isinstance(ref, str) and ref.startswith(prefix) and isinstance(defs, dict):
-            target = defs.get(ref[len(prefix):])
+            target = defs.get(_unescape_pointer_token(ref[len(prefix):]))
     if not isinstance(target, dict):
         raise SchemaError("%s: $ref %r does not resolve to an entry of this schema's '$defs' or "
                           "'definitions'" % (path, ref))
@@ -215,10 +234,10 @@ def _field(path: str, name: str, prop: Dict[str, Any], root: Optional[Dict[str, 
         # that is not an array (a JSON number, a boolean -- `bool` subclasses `int` and so is neither
         # `None` nor iterable the way a list is) used to fall straight into the comprehension below
         # and leak `TypeError: 'int' object is not iterable`. A non-array union is not a recognised
-        # optional wrapper, so it is left to the terminal "unsupported schema" rejection, which names
-        # the path exactly like the non-array `enum` case does.
-        if isinstance(union, list):
-            branches = [b for b in union if isinstance(b, dict) and b.get("type") != "null"]
+        # optional wrapper and reaches the path-qualified "unsupported schema" rejection below.
+        # Only arrays of object schemas can use this Optional[...] shortcut.
+        if isinstance(union, list) and all(isinstance(b, dict) for b in union):
+            branches = [b for b in union if b.get("type") != "null"]
             if len(branches) != 1:
                 raise SchemaError(
                     "%s: only 'Optional[...]' unions (one non-null branch) are supported, got %d"
@@ -290,11 +309,23 @@ def _project(answers: Dict[str, Any], fields: Sequence[_Field]) -> Dict[str, Any
             values[f.name] = None
             continue
         if f.kind == "noul":
-            values[f.name] = bool(float(answer.get("noul", 0.0)) >= 0.5)
+            # No `noul` field is no usable answer. The default read it as 0.0 and projected
+            # `False`, so an answer object carrying none of the keys this branch needs -- `{}`
+            # from a partial decode, a replayed row that lost its payload -- came back as a
+            # decided boolean rather than an omission, and a caller cannot tell the two apart.
+            # The `choice` branch below already omits exactly this case (`"choice" in answer`).
+            if "noul" not in answer:
+                continue
+            values[f.name] = bool(float(answer["noul"]) >= 0.5)
         elif f.kind == "score":
             probs = answer.get("probabilities") or {}
             if probs:
                 idx = max(range(len(probs)), key=lambda i: float(probs.get(str(i), probs.get(i, 0.0))))
+            elif "score" not in answer:
+                # Neither `probabilities` nor `score`: the same omission as above. The default
+                # read the missing level index as 0.0, so the field came back as its `minimum`
+                # -- a real level, indistinguishable from a decode that chose the lowest one.
+                continue
             else:
                 # `score` is always the probability-weighted 0-based level index (see
                 # `DecisionModel._decode_answers`), the same space `idx` is in above -- not an
@@ -302,11 +333,30 @@ def _project(answers: Dict[str, Any], fields: Sequence[_Field]) -> Dict[str, Any
                 # subtracted first. Subtracting it here and adding it back below used to cancel
                 # out, silently dropping `minimum` from every field whose schema does not start
                 # at 0.
-                idx = int(round(float(answer.get("score", 0.0))))
+                idx = int(round(float(answer["score"])))
+            # An index past the field's own levels is no usable answer, exactly as a choice
+            # naming none of the field's options is no usable answer (see the branch below):
+            # omit the field rather than let the value through. `minimum + idx` was returned
+            # unchecked, so `{"score": 99}` on a `{"minimum": 1, "maximum": 3}` field came back
+            # as 100 -- a value the schema this function projects onto forbids, handed to a
+            # caller whose next step is usually to validate against that same schema.
+            levels = len(f.question.get("criteria") or ())
+            if not 0 <= idx < levels:
+                continue
             values[f.name] = int(f.minimum or 0) + idx
         else:  # choice
-            label = str(answer.get("choice"))
-            values[f.name] = next((value for lbl, value in f.options if lbl == label), label)
+            # An answer naming none of the field's options is no usable answer: the field is
+            # omitted, exactly as a non-dict answer is, rather than the raw label passing
+            # through as the value. That fallback let a {"const": false} field come back as the
+            # string "true" -- a value its schema forbids. `answers_to_json` is public and the
+            # server validates the request, not the answer, so the answers reaching this map
+            # are not guaranteed to have come from a constrained decode.
+            if "choice" in answer:
+                label = _choice_label(answer["choice"])
+                for option_label, option_value in f.options:
+                    if option_label == label:
+                        values[f.name] = option_value
+                        break
     return values
 
 

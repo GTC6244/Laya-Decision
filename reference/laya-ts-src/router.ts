@@ -1,7 +1,7 @@
 import { analyse, validateExplain, type AnalyseOptions, type AnalyseResult } from "./lang.js";
 import { checkQuestion, type PredictOptions, type QuestionDef, type SystemOneResult } from "./agent.js";
 import { skippedLongResult, validateLongOptions, validateLongResult, type LongPredictOptions, type LongResult } from "./predict-long.js";
-import { checkMaxLoaded, checkMinConfidence, flagLowConfidence } from "./common.js";
+import { applyConfidenceGate, checkMaxLoaded, checkMinConfidence } from "./common.js";
 import { decide, decideBatch, type DecideOptions, type DecideBatchOptions, type DecisionResult } from "./structured.js";
 import {
   HookRegistry,
@@ -15,7 +15,7 @@ import {
   validateHooksTimeout,
   type Hook,
   type HookArg,
-  type PredictHook,
+  type PredictHookArg,
 } from "./hooks.js";
 
 export const BUNDLE_REPO = "convaiinnovations/laya";
@@ -159,8 +159,8 @@ export interface RouterOptions {
   /** Python-parity snake_case alias for `sha256Digests`. */
   sha256_digests?: Record<string, Record<string, string> | null> | null;
   hooks?: HookArg;
-  onPredictStart?: PredictHook;
-  onPredictEnd?: PredictHook;
+  onPredictStart?: PredictHookArg;
+  onPredictEnd?: PredictHookArg;
   hooksRaise?: boolean;
   /**
    * Per-hook time limit in seconds, applied to every hook this Router waits for; null or absent
@@ -196,8 +196,8 @@ export interface RouteOptions {
  */
 export interface PredictBatchOptions {
   hooks?: HookArg;
-  onPredictStart?: PredictHook;
-  onPredictEnd?: PredictHook;
+  onPredictStart?: PredictHookArg;
+  onPredictEnd?: PredictHookArg;
   hooksRaise?: boolean;
   minConfidence?: PredictOptions["minConfidence"];
   /** Python parity alias for minConfidence. */
@@ -479,15 +479,33 @@ export class Router extends HookRegistry {
     return this;
   }
 
-  unload(name?: string | null): void {
+  /** Free one model, or all of them; `onEvict` fires once per checkpoint actually freed, as in
+   * Python. The models are gone before this returns its promise, so a caller that does not
+   * await it still sees `loaded` updated; await it to let the `onEvict` hooks finish. An
+   * unknown name still throws synchronously, before anything is freed. */
+  unload(name?: string | null): Promise<void> {
+    let freed: string[];
     if (name === null || name === undefined) {
+      freed = [...new Set(this._order)].filter((key) => this._agents.has(key));
       this._agents.clear();
       this._order = [];
     } else {
       const key = normaliseName(name);
-      this._agents.delete(key);
+      freed = this._agents.delete(key) ? [key] : [];
       const i = this._order.indexOf(key);
       if (i !== -1) this._order.splice(i, 1);
+    }
+    return this._fireEvict(freed);
+  }
+
+  private async _fireEvict(freed: string[]): Promise<void> {
+    for (const victim of freed) {
+      await dispatchAsync(
+        composeHooks(this.hooks),
+        "onEvict",
+        new PredictContext({ states: [], questions: {}, model: victim, router: this }),
+        { raiseErrors: this.hooksRaise, timeoutMs: this.hooksTimeoutMs },
+      );
     }
   }
 
@@ -799,9 +817,7 @@ export class Router extends HookRegistry {
       ctx.markElapsed();
       if (ctx.results !== null && (!scan || Array.isArray(ctx.results))) {
         ctx.usage = aggregateUsage(ctx.results);
-        if (mc !== null) {
-          flagLowConfidence(ctx.results as unknown as Record<string, unknown>[], mc);
-        }
+        applyConfidenceGate(ctx.results as unknown as Record<string, unknown>[], mc);
       }
       try {
         await dispatchAsync(active, "onPredictEnd", ctx, { raiseErrors, timeoutMs });
@@ -992,7 +1008,7 @@ export class Router extends HookRegistry {
     const gate = (contexts: PredictContext[]): void => {
       if (mc === null) return;
       for (const ctx of contexts) {
-        if (ctx.results !== null) flagLowConfidence(ctx.results, mc);
+        if (ctx.results !== null) applyConfidenceGate(ctx.results, mc);
       }
     };
 
@@ -1142,14 +1158,14 @@ export class Router extends HookRegistry {
         }
       } catch (err) {
         gate(started);
+        // A failed checkpoint returns none of its results, even for a request
+        // that hit the cache or whose question group already finished.
         for (const ctx of started) {
-          if (ctx.results === null) {
-            ctx.error = err;
-            try {
-              dispatch(active, "onError", ctx, { raiseErrors });
-            } catch {
-              // Chained onto the batch failure, which is the one that propagates.
-            }
+          ctx.error = err;
+          try {
+            dispatch(active, "onError", ctx, { raiseErrors });
+          } catch {
+            // The batch failure remains the exception the caller receives.
           }
         }
         try {
